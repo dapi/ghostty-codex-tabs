@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APPLESCRIPT="${SCRIPT_DIR}/ghostty-codex-tabs.applescript"
+
+CWD="$PWD"
+OUTPUT_DIR="/tmp/ghostty-codex"
+SEARCH=0
+DRY_RUN=0
+MODEL=""
+declare -a TAB_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ghostty-codex-tabs [options] --tab <title> <prompt-file> [--tab <title> <prompt-file> ...]
+
+Options:
+  --cwd <dir>          Working directory for Ghostty tabs and Codex (-C). Default: current directory.
+  --output-dir <dir>   Directory for Codex final-message files. Default: /tmp/ghostty-codex.
+  --search             Enable Codex web search for each agent.
+  --model <model>      Pass -m <model> to codex exec.
+  --dry-run            Print generated commands instead of opening Ghostty tabs.
+  -h, --help           Show this help.
+EOF
+}
+
+die() {
+  echo >&2 "Error: $*"
+  exit 1
+}
+
+shell_quote() {
+  printf '%q' "$1"
+}
+
+safe_name() {
+  local value="$1"
+  value="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')"
+  value="$(printf '%s' "$value" | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+  [[ -n "$value" ]] || value="codex"
+  printf '%s' "$value"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cwd)
+      [[ $# -ge 2 ]] || die "--cwd requires a directory"
+      CWD="$2"
+      shift 2
+      ;;
+    --output-dir)
+      [[ $# -ge 2 ]] || die "--output-dir requires a directory"
+      OUTPUT_DIR="$2"
+      shift 2
+      ;;
+    --search)
+      SEARCH=1
+      shift
+      ;;
+    --model)
+      [[ $# -ge 2 ]] || die "--model requires a model name"
+      MODEL="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --tab)
+      [[ $# -ge 3 ]] || die "--tab requires <title> <prompt-file>"
+      TAB_ARGS+=("$2" "$3")
+      shift 3
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "Unknown argument: $1"
+      ;;
+  esac
+done
+
+[[ ${#TAB_ARGS[@]} -gt 0 ]] || die "At least one --tab <title> <prompt-file> pair is required"
+[[ -d "$CWD" ]] || die "Working directory does not exist: $CWD"
+[[ -f "$APPLESCRIPT" ]] || die "AppleScript not found: $APPLESCRIPT"
+command -v osascript >/dev/null 2>&1 || die "osascript not found"
+command -v codex >/dev/null 2>&1 || die "codex not found in PATH"
+CODEX_BIN="$(command -v codex)"
+
+CWD="$(cd "$CWD" && pwd)"
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+
+timestamp="$(date +%Y%m%d-%H%M%S)"
+declare -a OSASCRIPT_ARGS=("$CWD")
+declare -a OUTPUT_FILES=()
+declare -a RUN_SCRIPTS=()
+declare -a LOG_FILES=()
+
+for ((i = 0; i < ${#TAB_ARGS[@]}; i += 2)); do
+  title="${TAB_ARGS[$i]}"
+  prompt_file="${TAB_ARGS[$((i + 1))]}"
+
+  [[ -f "$prompt_file" ]] || die "Prompt file does not exist: $prompt_file"
+  prompt_file="$(cd "$(dirname "$prompt_file")" && pwd)/$(basename "$prompt_file")"
+
+  safe_title="$(safe_name "$title")"
+  output_file="${OUTPUT_DIR}/${timestamp}-${safe_title}.out"
+  run_script="${OUTPUT_DIR}/${timestamp}-${safe_title}.sh"
+  log_file="${OUTPUT_DIR}/${timestamp}-${safe_title}.jsonl"
+  OUTPUT_FILES+=("$output_file")
+  RUN_SCRIPTS+=("$run_script")
+  LOG_FILES+=("$log_file")
+
+  command_parts=("$CODEX_BIN" "-C" "$CWD" "--sandbox" "danger-full-access" "-a" "never")
+  [[ -z "$MODEL" ]] || command_parts+=("-m" "$MODEL")
+  [[ "$SEARCH" -eq 0 ]] || command_parts+=("--search")
+  command_parts+=("exec" "--json" "-o" "$output_file" "-")
+
+  codex_command=""
+  for part in "${command_parts[@]}"; do
+    [[ -z "$codex_command" ]] || codex_command+=" "
+    codex_command+="$(shell_quote "$part")"
+  done
+  codex_command+=" < $(shell_quote "$prompt_file")"
+
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'set -uo pipefail\n'
+    printf 'cd %s\n' "$(shell_quote "$CWD")"
+    printf 'set -o pipefail\n'
+    printf '%s 2>&1 | tee %s\n' "$codex_command" "$(shell_quote "$log_file")"
+    printf 'status=${PIPESTATUS[0]}\n'
+    printf 'echo\n'
+    printf 'echo %s\n' "$(shell_quote "[ghostty-codex-tabs] final message: $output_file")"
+    printf 'echo %s\n' "$(shell_quote "[ghostty-codex-tabs] live log: $log_file")"
+    printf 'echo %s "$status"\n' "$(shell_quote "[ghostty-codex-tabs] exit status:")"
+    printf 'exit "$status"\n'
+  } > "$run_script"
+  chmod +x "$run_script"
+
+  command_text="bash $(shell_quote "$run_script")"
+
+  OSASCRIPT_ARGS+=("$title" "$command_text")
+done
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "AppleScript: $APPLESCRIPT"
+  echo "Working directory: $CWD"
+  echo "Output directory: $OUTPUT_DIR"
+  echo
+  for ((i = 1; i < ${#OSASCRIPT_ARGS[@]}; i += 2)); do
+    echo "Tab: ${OSASCRIPT_ARGS[$i]}"
+    echo "Command: ${OSASCRIPT_ARGS[$((i + 1))]}"
+    echo "Run script: ${RUN_SCRIPTS[$(((i - 1) / 2))]}"
+    echo "Live log: ${LOG_FILES[$(((i - 1) / 2))]}"
+    echo
+  done
+  exit 0
+fi
+
+osascript "$APPLESCRIPT" "${OSASCRIPT_ARGS[@]}"
+
+echo "Launched $((${#OSASCRIPT_ARGS[@]} / 2)) Ghostty Codex tab(s)."
+printf 'Run scripts:\n'
+printf '  %s\n' "${RUN_SCRIPTS[@]}"
+printf 'Live JSONL logs:\n'
+printf '  %s\n' "${LOG_FILES[@]}"
+printf 'Final message files:\n'
+printf '  %s\n' "${OUTPUT_FILES[@]}"

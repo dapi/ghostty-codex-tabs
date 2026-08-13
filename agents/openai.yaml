@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ghostty Codex Tabs"
+  short_description: "Launch Codex agents in Ghostty tabs"
+  default_prompt: "Use $ghostty-codex-tabs to launch Codex agents in new Ghostty tabs from prompt files."
